@@ -1,0 +1,95 @@
+# Headless demo image for EOS, made for an independent replication of the ICRA 2025 paper.
+#
+# One image holds PostgreSQL, an S3 server (SeaweedFS), a headless Chromium for the fluid
+# simulation of the color example, and EOS of this repository in /opt/eos.
+#
+#   docker build -f docker/Dockerfile.demo -t eos-demo .
+#   docker run --rm --shm-size=2g eos-demo                quick demo (about 1-2 min)
+#   docker run --rm --shm-size=2g eos-demo tests          test suite
+#   docker run --rm --shm-size=2g eos-demo color 60       color campaign without a language model
+#
+# The stage "paper" adds EOS 0.7.2 (2025-02), the release closest to the paper, with its color_lab package:
+#
+#   docker build -f docker/Dockerfile.demo --target paper -t eos-demo:paper .
+#   docker run --rm --shm-size=2g -v <out>:/out eos-demo:paper paper      campaigns of Table I (about 3 h on a CPU)
+#
+# The modes "color" and "paper" render the fluid on the CPU at the lowest quality. On an NVIDIA GPU, at the default
+# quality of the page: --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all -e SIM_GPU=1
+#
+# On a host whose default runtime is nvidia, add -e NVIDIA_VISIBLE_DEVICES=void for a run on the CPU.
+FROM python:3.11-slim-trixie AS current
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN printf 'Acquire::Retries "8";\nAcquire::http::Timeout "60";\n' > /etc/apt/apt.conf.d/80retries \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git procps postgresql \
+ && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium fonts-dejavu-core libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 \
+ && rm -rf /var/lib/apt/lists/*
+
+# S3 server. The compose file of EOS 0.7.2 pins a MinIO release that can no longer be
+# downloaded; the current compose file of EOS uses SeaweedFS, so both versions use it here.
+ARG WEED_VERSION=4.59
+RUN curl -fL --retry 20 --retry-all-errors -C - -o /opt/weed.tar.gz \
+      "https://github.com/seaweedfs/seaweedfs/releases/download/${WEED_VERSION}/linux_amd64.tar.gz" \
+ && tar -xzf /opt/weed.tar.gz -C /usr/local/bin weed \
+ && rm /opt/weed.tar.gz
+
+RUN pip install --no-cache-dir --retries 20 uv==0.9.18
+ENV UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=20 UV_CONCURRENT_DOWNLOADS=3 UV_LINK_MODE=copy UV_NO_CACHE=1 \
+    UV_COMPILE_BYTECODE=1
+
+# --- EOS of this repository -------------------------------------------------------------
+WORKDIR /opt/eos
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv venv -q .venv \
+ && uv pip install --python .venv --index-url https://download.pytorch.org/whl/cpu "torch==2.14.1+cpu"
+RUN uv export -q --frozen --no-hashes --no-emit-project --group dev --group claude_agent_sdk --no-group docs -o /opt/head_all.txt \
+ && grep -vE '^(torch|triton|nvidia-|cuda-)' /opt/head_all.txt > /opt/head_req.txt \
+ && uv pip install --python .venv --no-deps -r /opt/head_req.txt
+COPY eos ./eos
+COPY scripts ./scripts
+COPY tests ./tests
+COPY user ./user
+COPY docs/_examples ./docs/_examples
+RUN uv pip install --python .venv --no-deps -e .
+
+# The color example for the current version, used by the validation check and the mode "color"
+ARG EXAMPLES_COMMIT=a0e0507
+RUN git clone https://github.com/UNC-Robotics/eos-examples /opt/examples && git -C /opt/examples checkout -q "${EXAMPLES_COMMIT}"
+
+COPY docker/demo /opt/demo
+RUN useradd -m -u 1000 eos && mkdir -p /out && chmod -R a+rX /opt/demo \
+ && chown eos:eos /opt/eos /out && chown -R eos:eos /opt/eos/user /opt/eos/tests
+USER eos
+ENV HOME=/home/eos PYTHONUNBUFFERED=1 RAY_USAGE_STATS_ENABLED=0 OUT_DIR=/out \
+    BROWSER="/bin/bash /opt/demo/browser.sh %s"
+ENTRYPOINT ["/bin/bash", "/opt/demo/run_demo.bash"]
+CMD ["demo"]
+
+# --- Stage "paper": EOS 0.7.2 and its example package ------------------------------------
+FROM current AS paper
+USER root
+ARG EOS_PAPER_COMMIT=356a423
+ARG EXAMPLES_PAPER_COMMIT=1dfd04f
+RUN git clone https://github.com/UNC-Robotics/eos /opt/eos_paper \
+ && git -C /opt/eos_paper checkout -q "${EOS_PAPER_COMMIT}" \
+ && git clone https://github.com/UNC-Robotics/eos-examples /opt/examples_paper \
+ && git -C /opt/examples_paper checkout -q "${EXAMPLES_PAPER_COMMIT}" \
+ && cp -r /opt/examples_paper/color_lab /opt/eos_paper/user/color_lab
+# The lock files choose the CUDA build of PyTorch; the same version is taken as CPU build.
+RUN cd /opt/eos_paper && uv venv -q .venv \
+ && uv pip install --python .venv --index-url https://download.pytorch.org/whl/cpu "torch==2.4.1+cpu"
+RUN cd /opt/eos_paper \
+ && uv export -q --frozen --no-hashes --no-emit-project --group dev --no-group docs -o /opt/paper_all.txt \
+ && grep -vE '^(torch|triton|nvidia-|cuda-)' /opt/paper_all.txt > /opt/paper_req.txt \
+ && uv pip install --python .venv --no-deps -r /opt/paper_req.txt \
+ && uv pip install --python .venv --no-deps -e . \
+ && uv pip install --python .venv --no-deps websockets==14.2 pymixbox
+RUN chown eos:eos /opt/eos_paper && chown -R eos:eos /opt/eos_paper/user /opt/eos_paper/tests
+USER eos
+CMD ["paper"]
+
+# --- Default: only the current version ---------------------------------------------------
+FROM current
